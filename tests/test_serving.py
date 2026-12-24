@@ -1,5 +1,6 @@
 """Unit tests for the Mojo serving wrapper (no model download required)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -109,6 +110,47 @@ def test_fallback_normalize_english_and_percent():
     assert "December twenty-four, two thousand twenty-six" in out
     assert fallback_normalize_text("Hola 123", "es") == "Hola 123"
     assert normalize_text_with_fallback("27 độ C", "vi") == "hai mươi bảy độ Xê"
+
+
+def test_fallback_normalize_vietnamese_news_numbers():
+    text = (
+        "Từ 15h hôm nay, giá xăng, dầu cùng tăng 140-590 đồng một lít, kg. "
+        "Bình quân 7 ngày qua, giá xăng RON95 tăng 3,9%, lên gần 100 USD một thùng. "
+        "Theo điều hành chiều 24/12, xăng E10 RON 95-III tăng 590 đồng, lên 18.630 đồng; "
+        "E5 RON 92 thêm 560 đồng, ở mức 17.900 đồng. "
+        "Xung đột Nga - Ukraine kéo dài."
+    )
+    out = fallback_normalize_text(text, "vi")
+    assert "mười lăm giờ" in out
+    assert "một trăm bốn mươi đến năm trăm chín mươi đồng" in out
+    assert "ki lô gam" in out
+    assert "R O N chín mươi lăm tăng ba phẩy chín phần trăm" in out
+    assert "một trăm đô la Mỹ một thùng" in out
+    assert "chiều ngày hai mươi tư tháng mười hai" in out
+    assert "E mười R O N chín mươi lăm ba" in out
+    assert "mười tám nghìn sáu trăm ba mươi đồng" in out
+    assert "E năm R O N chín mươi hai" in out
+    assert "mười bảy nghìn chín trăm đồng" in out
+    assert "Nga, Ukraine" in out
+    assert not re.search(r"\d", out)
+
+    chunks = split_sentences(out, max_chars=120)
+    assert len(chunks) >= 3
+    assert "".join(out.split()) == "".join("".join(chunks).split())
+
+
+def test_prepare_normalizes_by_default():
+    text, mode, instruct, language, _ = ServingEngine._prepare(
+        "Lúc 9:30 có 2 người.", "vi", None, "cached", None, {},
+    )
+    assert text == "Lúc chín giờ ba mươi có hai người."
+    assert mode == "clone"
+    assert instruct is None
+    assert language == "vi"
+    raw, _, _, _, _ = ServingEngine._prepare(
+        "Lúc 9:30 có 2 người.", "vi", None, "cached", None, {"normalize_text": False},
+    )
+    assert raw == "Lúc 9:30 có 2 người."
 
 
 def test_split_sentences_preserves_tags_and_abbreviations():

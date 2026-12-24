@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 _BRACKET_RE = re.compile(r"\[[^\[\]]*\]")
 _CLOSING_MARKS = set("\"'“”‘’）]》>」】")
 _SPLIT_PUNCT = set(".,;!?。，；！？\n")
+_SENT_END_PUNCT = set(".!?。！？\n")
 
 _VI_ONES = [
     "không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín",
@@ -209,7 +210,19 @@ def _normalize_vi(s: str, nw: Callable[[str], str]) -> str:
         s,
         flags=re.IGNORECASE,
     )
-    # Time: 9h30, 9:30, 14 giờ 45
+    # Short date without year: 24/12 -> ngày 24 tháng 12
+    s = re.sub(
+        r"(?<!\d)(\d{1,2})/(\d{1,2})(?![\d/])",
+        lambda m: f"ngày {int_to_words_vi(int(m.group(1)))} tháng {int_to_words_vi(int(m.group(2)))}",
+        s,
+    )
+    # Numeric ranges with no spaces around the dash: 140-590 -> 140 đến 590
+    s = re.sub(
+        r"(?<![\w.,])(\d[\d.,]*)[-–—](\d[\d.,]*)(?![\w.,])",
+        lambda m: f"{nw(m.group(1))} đến {nw(m.group(2))}",
+        s,
+    )
+    # Time: 9h30, 9:30, 14 giờ 45, and bare "15h" -> "15 giờ"
     s = re.sub(
         r"(?<!\d)(\d{1,2})\s*(?:[:h]|giờ)\s*(\d{2})(?!\d)",
         lambda m: f"{nw(m.group(1))} giờ {nw(m.group(2))}",
@@ -217,6 +230,28 @@ def _normalize_vi(s: str, nw: Callable[[str], str]) -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(r"(?<!\d)(\d{1,2})\s*giờ(?!\s*\d)", lambda m: f"{nw(m.group(1))} giờ", s)
+    s = re.sub(r"(?<!\d)(\d{1,2})\s*h(?![\w])", lambda m: f"{nw(m.group(1))} giờ", s)
+    # Common news/fuel abbreviations and units.
+    _roman = {"I": "một", "II": "hai", "III": "ba", "IV": "bốn", "V": "năm"}
+
+    def _fuel_grade(m: re.Match) -> str:
+        grade = nw(m.group(1))
+        roman = m.group(2)
+        if roman:
+            grade += " " + (_roman.get(roman.upper(), "") or nw(roman))
+        return "R O N " + grade
+
+    s = re.sub(
+        r"(?<![\w])RON\s*[- ]?(\d{2,3})(?:\s*-\s*([IVX]{1,4}|\d{1,3}))?(?!\w)",
+        _fuel_grade,
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"(?<![\w])E\s*(\d{1,2})(?![\w])", lambda m: "E " + nw(m.group(1)), s)
+    s = re.sub(r"\bUSD\b", "đô la Mỹ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bkg\b", "ki lô gam", s, flags=re.IGNORECASE)
+    # Spaced hyphen between words marks a pause/apposition, not a minus sign.
+    s = re.sub(r"(?<=[^\W\d_]) - (?=[^\W\d_])", ", ", s)
     # Currency: 500.000đ / 500.000 đồng / 12 triệu đồng
     s = re.sub(
         r"(?<![\w])(\d[\d.,]*)\s*(triệu|nghìn|tỷ)?\s*(?:đồng|đ|VND|vnđ)\b",
@@ -325,7 +360,7 @@ def split_sentences(
         return f"\x00{len(tags) - 1}\x00"
 
     protected = _BRACKET_RE.sub(_protect, text)
-    pieces: List[str] = []
+    pieces: List[tuple[str, bool]] = []
     current: List[str] = []
 
     for ch in protected:
@@ -336,52 +371,58 @@ def split_sentences(
                 last_word = candidate.split()[-1] if candidate.split() else ""
                 if last_word in ABBREVIATIONS or re.fullmatch(r"\d", last_word):
                     continue
-            pieces.append(candidate)
+            pieces.append((candidate, ch in _SENT_END_PUNCT))
             current = []
     tail = "".join(current).strip()
     if tail:
         if pieces and all(c in _CLOSING_MARKS for c in tail):
-            pieces[-1] = (pieces[-1] + tail).strip()
+            prev, end = pieces[-1]
+            pieces[-1] = ((prev + tail).strip(), end)
         else:
-            pieces.append(tail)
+            pieces.append((tail, False))
 
     # Closing quotes/brackets immediately after split punctuation belong to the
     # preceding sentence, not the next one.
-    fixed: List[str] = []
-    for piece in pieces:
+    fixed: List[tuple[str, bool]] = []
+    for piece, end in pieces:
         if fixed and piece:
             i = 0
             while i < len(piece) and piece[i] in _CLOSING_MARKS:
                 i += 1
             if i:
-                fixed[-1] = (fixed[-1] + piece[:i]).strip()
+                prev, prev_end = fixed[-1]
+                fixed[-1] = ((prev + piece[:i]).strip(), end or prev_end)
                 piece = piece[i:].strip()
         if piece:
-            fixed.append(piece)
+            fixed.append((piece, end))
     pieces = fixed
 
-    # Merge short pieces into their neighbour; split overlong pieces at commas.
-    merged: List[str] = []
-    for piece in pieces:
+    # Merge comma-separated clauses into sentence-sized chunks (smoother
+    # prosody than one chunk per comma); keep hard sentence boundaries apart.
+    merged: List[tuple[str, bool]] = []
+    for piece, end in pieces:
         if not piece:
             continue
         while len(piece) > max_chars:
             cut = _find_clause_break(piece, max_chars)
             if cut <= 0:
                 break
-            merged.append(piece[:cut].strip())
+            merged.append((piece[:cut].strip(), False))
             piece = piece[cut:].strip()
         if not piece:
             continue
-        if merged and (len(merged[-1]) < min_chars or len(piece) < min_chars):
-            merged[-1] = (merged[-1] + " " + piece).strip()
-        else:
-            merged.append(piece)
+        if merged:
+            prev, prev_end = merged[-1]
+            fits = len(prev) + 1 + len(piece) <= max_chars
+            if (fits and not prev_end) or len(prev) < min_chars or len(piece) < min_chars:
+                merged[-1] = ((prev + " " + piece).strip(), end)
+                continue
+        merged.append((piece, end))
 
     def _restore(s: str) -> str:
         return re.sub(r"\x00(\d+)\x00", lambda m: tags[int(m.group(1))], s)
 
-    return [_restore(p) for p in merged if _restore(p)]
+    return [p for p in (_restore(text) for text, _ in merged) if p]
 
 
 def _find_clause_break(piece: str, max_chars: int) -> int:

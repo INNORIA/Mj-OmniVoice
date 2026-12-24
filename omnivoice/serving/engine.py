@@ -419,7 +419,7 @@ class ServingEngine:
             raise ValueError("instruct cannot be combined with a reference voice")
         mode = "design" if instruct else ("clone" if has_prompt_source else "auto")
         raw_options = dict(options or {})
-        normalize_text = bool(raw_options.pop("normalize_text", False))
+        normalize_text = bool(raw_options.pop("normalize_text", True))
         generation_config = build_generation_config(raw_options)
         if normalize_text:
             text = normalize_text_with_fallback(text, language)
