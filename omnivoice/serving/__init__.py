@@ -7,24 +7,36 @@ pin this fork while ``upstream`` (k2-fsa/OmniVoice) keeps moving::
 
     engine = ServingEngine.load(ServingConfig(enable_asr=False))
     result = engine.synthesize("Xin chào", language="vi", prompt_cache_key="...")
+    for chunk in engine.synthesize_stream("Chào bạn. Hẹn gặp lại.", language="vi"):
+        ...
 """
 
 from omnivoice.serving.engine import (
     ServingConfig,
     ServingEngine,
+    StreamChunk,
     SynthesisResult,
     build_generation_config,
     prompt_cache_path,
     resolve_device,
     resolve_dtype,
 )
+from omnivoice.serving.text import (
+    fallback_normalize_text,
+    normalize_text_with_fallback,
+    split_sentences,
+)
 
 __all__ = [
     "ServingConfig",
     "ServingEngine",
+    "StreamChunk",
     "SynthesisResult",
     "build_generation_config",
+    "fallback_normalize_text",
+    "normalize_text_with_fallback",
     "prompt_cache_path",
     "resolve_device",
     "resolve_dtype",
+    "split_sentences",
 ]

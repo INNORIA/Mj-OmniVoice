@@ -20,6 +20,8 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from omnivoice.serving.text import normalize_text_with_fallback, split_sentences
+
 logger = logging.getLogger(__name__)
 
 _DTYPE_MAP = {
@@ -101,6 +103,30 @@ class SynthesisResult:
     prompt_cache_hit: bool = False
     prompt_cache_used: bool = False
     timings_ms: dict[str, float] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.timings_ms is None:
+            self.timings_ms = {}
+
+    @property
+    def duration_seconds(self) -> float:
+        return float(len(self.waveform)) / float(self.sample_rate)
+
+
+@dataclass
+class StreamChunk:
+    """One sentence-sized synthesized chunk yielded by ``synthesize_stream``."""
+
+    index: int
+    text: str
+    waveform: np.ndarray
+    sample_rate: int
+    mode: str
+    timings_ms: dict[str, float] = None  # type: ignore[assignment]
+    prompt_cache_hit: bool = False
+    prompt_cache_used: bool = False
+    prompt_ms: Optional[float] = None
+    generate_ms: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.timings_ms is None:
@@ -345,8 +371,121 @@ class ServingEngine:
                 tmp.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
+    # Prompt creation / prewarm
+    # ------------------------------------------------------------------
+    def prewarm_prompt(
+        self,
+        *,
+        prompt_cache_key: str,
+        ref_audio_path: str,
+        ref_text: Optional[str] = None,
+    ) -> bool:
+        """Create and persist one ``VoiceClonePrompt`` if it is not cached yet.
+
+        Returns ``True`` when a new prompt was created, ``False`` when the cache
+        was already warm.
+        """
+        cache_path = self._prompt_file(prompt_cache_key)
+        if cache_path is not None and cache_path.is_file():
+            return False
+        with self._lock:
+            if cache_path is not None and cache_path.is_file():
+                return False
+            prompt = self._create_prompt(ref_audio_path, ref_text)
+            if cache_path is not None:
+                self._save_prompt(prompt, cache_path)
+            logger.info("Prewarmed voice prompt %s", prompt_cache_key)
+            return True
+
+    # ------------------------------------------------------------------
     # Synthesis
     # ------------------------------------------------------------------
+    @staticmethod
+    def _prepare(
+        text: str,
+        language: Optional[str],
+        instruct: Optional[str],
+        prompt_cache_key: Optional[str],
+        ref_audio_path: Optional[str],
+        options: Optional[dict[str, Any]],
+    ) -> tuple[str, str, Optional[str], Optional[str], Any]:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("text must not be empty")
+        instruct = (instruct or "").strip() or None
+        language = (language or "").strip() or None
+        has_prompt_source = bool(prompt_cache_key or ref_audio_path)
+        if instruct and has_prompt_source:
+            raise ValueError("instruct cannot be combined with a reference voice")
+        mode = "design" if instruct else ("clone" if has_prompt_source else "auto")
+        raw_options = dict(options or {})
+        normalize_text = bool(raw_options.pop("normalize_text", False))
+        generation_config = build_generation_config(raw_options)
+        if normalize_text:
+            text = normalize_text_with_fallback(text, language)
+        return text, mode, instruct, language, generation_config
+
+    def _resolve_prompt(
+        self,
+        prompt_cache_key: Optional[str],
+        ref_audio_path: Optional[str],
+        ref_text: Optional[str],
+        timings: dict[str, float],
+        *,
+        state: dict[str, Any],
+    ) -> Any:
+        """Resolve a cached/new clone prompt, reusing it across stream chunks."""
+        if state.get("prompt_resolved"):
+            return state.get("prompt")
+        prompt = None
+        prompt_cache_hit = False
+        prompt_cache_used = bool(prompt_cache_key)
+        if prompt_cache_key:
+            cache_path = self._prompt_file(prompt_cache_key)
+            if cache_path is not None and cache_path.is_file():
+                t0 = time.perf_counter()
+                try:
+                    prompt = self._load_prompt(cache_path)
+                    prompt_cache_hit = True
+                except Exception as exc:  # corrupted cache -> rebuild
+                    logger.warning(
+                        "Ignoring unreadable prompt cache %s: %s", cache_path, exc
+                    )
+                    prompt = None
+                timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+            if prompt is None:
+                if not ref_audio_path:
+                    raise FileNotFoundError(
+                        "No cached prompt and no ref_audio_path was supplied"
+                    )
+                t0 = time.perf_counter()
+                prompt = self._create_prompt(ref_audio_path, ref_text)
+                if cache_path is not None:
+                    self._save_prompt(prompt, cache_path)
+                timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        elif ref_audio_path:
+            t0 = time.perf_counter()
+            prompt = self._create_prompt(ref_audio_path, ref_text)
+            timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+
+        state["prompt_resolved"] = True
+        state["prompt"] = prompt
+        state["prompt_cache_hit"] = prompt_cache_hit
+        state["prompt_cache_used"] = prompt_cache_used
+        state["prompt_ms"] = timings.get("prompt_ms")
+        return prompt
+
+    @staticmethod
+    def _waveform(audios: Any) -> np.ndarray:
+        if not audios:
+            raise RuntimeError("OmniVoice returned no audio")
+        waveform = np.asarray(audios[0], dtype=np.float32)
+        if waveform.ndim != 1:
+            waveform = waveform.reshape(-1)
+        if waveform.size == 0:
+            raise RuntimeError("OmniVoice returned empty audio")
+        return waveform
+
     def synthesize(
         self,
         text: str,
@@ -368,70 +507,23 @@ class ServingEngine:
         * design: ``instruct``
         * auto: none of the above
         """
-        text = (text or "").strip()
-        if not text:
-            raise ValueError("text must not be empty")
-        instruct = (instruct or "").strip() or None
-        language = (language or "").strip() or None
-
-        has_prompt_source = bool(prompt_cache_key or ref_audio_path)
-        if instruct and has_prompt_source:
-            raise ValueError("instruct cannot be combined with a reference voice")
-
-        if instruct:
-            mode = "design"
-        elif has_prompt_source:
-            mode = "clone"
-        else:
-            mode = "auto"
-
-        raw_options = dict(options or {})
-        normalize_text = bool(raw_options.pop("normalize_text", False))
-        generation_config = build_generation_config(raw_options)
-
+        text, mode, instruct, language, generation_config = self._prepare(
+            text, language, instruct, prompt_cache_key, ref_audio_path, options
+        )
         timings: dict[str, float] = {}
-        prompt = None
-        prompt_cache_hit = False
-        prompt_cache_used = False
+        state: dict[str, Any] = {}
 
         with self._lock:
-            if prompt_cache_key:
-                prompt_cache_used = True
-                cache_path = self._prompt_file(prompt_cache_key)
-                if cache_path is not None and cache_path.is_file():
-                    t0 = time.perf_counter()
-                    try:
-                        prompt = self._load_prompt(cache_path)
-                        prompt_cache_hit = True
-                    except Exception as exc:  # corrupted cache -> rebuild
-                        logger.warning(
-                            "Ignoring unreadable prompt cache %s: %s", cache_path, exc
-                        )
-                        prompt = None
-                    timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-                if prompt is None:
-                    if not ref_audio_path:
-                        raise FileNotFoundError(
-                            "No cached prompt and no ref_audio_path was supplied"
-                        )
-                    t0 = time.perf_counter()
-                    prompt = self._create_prompt(ref_audio_path, ref_text)
-                    if cache_path is not None:
-                        self._save_prompt(prompt, cache_path)
-                    timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-            elif ref_audio_path:
-                # One-off clone without persistent cache (still requires text or ASR).
-                t0 = time.perf_counter()
-                prompt = self._create_prompt(ref_audio_path, ref_text)
-                timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-
+            prompt = self._resolve_prompt(
+                prompt_cache_key, ref_audio_path, ref_text, timings, state=state
+            )
             kwargs: dict[str, Any] = {
                 "text": text,
                 "language": language,
                 "voice_clone_prompt": prompt,
                 "instruct": instruct,
                 "generation_config": generation_config,
-                "normalize_text": normalize_text,
+                "normalize_text": False,  # already normalized with fallback above
             }
             if speed is not None:
                 kwargs["speed"] = float(speed)
@@ -442,19 +534,80 @@ class ServingEngine:
             audios = self.model.generate(**kwargs)
             timings["generate_ms"] = round((time.perf_counter() - t0) * 1000, 3)
 
-        if not audios:
-            raise RuntimeError("OmniVoice returned no audio")
-        waveform = np.asarray(audios[0], dtype=np.float32)
-        if waveform.ndim != 1:
-            waveform = waveform.reshape(-1)
-        if waveform.size == 0:
-            raise RuntimeError("OmniVoice returned empty audio")
-
         return SynthesisResult(
-            waveform=waveform,
+            waveform=self._waveform(audios),
             sample_rate=self.sample_rate,
             mode=mode,
-            prompt_cache_hit=prompt_cache_hit,
-            prompt_cache_used=prompt_cache_used,
+            prompt_cache_hit=bool(state["prompt_cache_hit"]),
+            prompt_cache_used=bool(state["prompt_cache_used"]),
             timings_ms=timings,
         )
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        language: Optional[str] = None,
+        instruct: Optional[str] = None,
+        prompt_cache_key: Optional[str] = None,
+        ref_audio_path: Optional[str] = None,
+        ref_text: Optional[str] = None,
+        speed: Optional[float] = None,
+        duration: Optional[float] = None,
+        options: Optional[dict[str, Any]] = None,
+        max_chunk_chars: int = 120,
+        min_chunk_chars: int = 8,
+    ):
+        """Yield sentence-sized :class:`StreamChunk` objects as they are ready.
+
+        The clone prompt (when applicable) is created once and reused for every
+        sentence, avoiding repeated reference-audio preprocessing.
+        """
+        text, mode, instruct, language, generation_config = self._prepare(
+            text, language, instruct, prompt_cache_key, ref_audio_path, options
+        )
+        chunks = split_sentences(
+            text, max_chars=max(20, int(max_chunk_chars)), min_chars=max(1, int(min_chunk_chars))
+        )
+        if not chunks:
+            raise ValueError("text must not be empty")
+        total_chars = max(1, sum(len(c) for c in chunks))
+        state: dict[str, Any] = {}
+
+        for index, chunk_text in enumerate(chunks):
+            timings: dict[str, float] = {}
+            with self._lock:
+                prompt = self._resolve_prompt(
+                    prompt_cache_key, ref_audio_path, ref_text, timings, state=state
+                )
+                kwargs: dict[str, Any] = {
+                    "text": chunk_text,
+                    "language": language,
+                    "voice_clone_prompt": prompt,
+                    "instruct": instruct,
+                    "generation_config": generation_config,
+                    "normalize_text": False,
+                }
+                if speed is not None:
+                    kwargs["speed"] = float(speed)
+                if duration is not None:
+                    kwargs["duration"] = max(
+                        0.5, float(duration) * len(chunk_text) / total_chars
+                    )
+                t0 = time.perf_counter()
+                audios = self.model.generate(**kwargs)
+                timings["generate_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+                waveform = self._waveform(audios)
+
+            yield StreamChunk(
+                index=index,
+                text=chunk_text,
+                waveform=waveform,
+                sample_rate=self.sample_rate,
+                mode=mode,
+                timings_ms=timings,
+                prompt_cache_hit=bool(state["prompt_cache_hit"]),
+                prompt_cache_used=bool(state["prompt_cache_used"]),
+                prompt_ms=state.get("prompt_ms"),
+                generate_ms=timings.get("generate_ms"),
+            )

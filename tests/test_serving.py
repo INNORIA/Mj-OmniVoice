@@ -5,12 +5,18 @@ from pathlib import Path
 import pytest
 import torch
 
+import numpy as np
+
 from omnivoice.serving import (
     ServingConfig,
+    ServingEngine,
     build_generation_config,
+    fallback_normalize_text,
+    normalize_text_with_fallback,
     prompt_cache_path,
     resolve_device,
     resolve_dtype,
+    split_sentences,
 )
 from omnivoice.serving.engine import (
     ServingConfigError,
@@ -78,3 +84,115 @@ def test_generation_options_whitelist():
     assert cfg.num_step == 16
     assert cfg.denoise is False
     assert cfg.guidance_scale == 2.0
+
+
+def test_fallback_normalize_vietnamese_numbers_dates_time_units():
+    text = (
+        "Chào bạn, hiện là 9 giờ 30 sáng ngày 24 tháng 12, nhiệt độ 27 độ C. "
+        "Tôi sẽ giúp bạn đặt lịch hẹn lúc 14 giờ 45 chiều nay."
+    )
+    out = fallback_normalize_text(text, "vi")
+    assert "chín giờ ba mươi sáng ngày hai mươi tư tháng mười hai" in out
+    assert "hai mươi bảy độ Xê" in out
+    assert "mười bốn giờ bốn mươi lăm chiều nay" in out
+    # Control tags are preserved verbatim.
+    tagged = fallback_normalize_text("Giá 250.000đ [laughter] lúc 9:30", "vi")
+    assert "[laughter]" in tagged
+    assert "hai trăm năm mươi nghìn đồng" in tagged
+    assert "chín giờ ba mươi" in tagged
+
+
+def test_fallback_normalize_english_and_percent():
+    out = fallback_normalize_text("Sales grew 27% to $1,234.50 on 12/24/2026.", "en")
+    assert "twenty-seven percent" in out
+    assert "one thousand two hundred thirty-four point five zero dollars" in out
+    assert "December twenty-four, two thousand twenty-six" in out
+    assert fallback_normalize_text("Hola 123", "es") == "Hola 123"
+    assert normalize_text_with_fallback("27 độ C", "vi") == "hai mươi bảy độ Xê"
+
+
+def test_split_sentences_preserves_tags_and_abbreviations():
+    text = (
+        "Chào bạn [laughter]. Đây là Dr. Nguyễn, lúc 9:30. "
+        "Một câu rất dài, có nhiều vế, và nên được tách ở dấu phẩy khi vượt giới hạn, "
+        "để tiếng đầu ra được phát sớm hơn cho người dùng."
+    )
+    parts = split_sentences(text, max_chars=70, min_chars=10)
+    assert parts
+    assert "".join("" if p.startswith("[") else p for p in parts)
+    assert "[laughter]" in parts[0]
+    assert "Dr. Nguyễn" in " ".join(parts)
+    assert "9:30" in " ".join(parts)
+    assert all(p.strip() for p in parts)
+    assert len(parts) >= 4
+
+
+class _FakeModel:
+    sampling_rate = 24000
+
+    def __init__(self):
+        self.calls = []
+        self.prompts_created = 0
+
+    def create_voice_clone_prompt(self, ref_audio, ref_text, preprocess_prompt=True):
+        self.prompts_created += 1
+        return {"ref": ref_audio, "text": ref_text}
+
+    def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        return [np.zeros(240, dtype=np.float32)]
+
+
+def test_stream_reuses_single_prompt_and_yields_chunks(tmp_path: Path, monkeypatch):
+    model = _FakeModel()
+    engine = ServingEngine(
+        model,
+        ServingConfig(prompt_cache_dir=str(tmp_path), enable_asr=False),
+        device="cpu",
+        dtype=torch.float32,
+        asr_device="cpu",
+        asr_available=False,
+        asr_error=None,
+        load_seconds=0.0,
+    )
+    monkeypatch.setattr(engine, "_save_prompt", lambda prompt, path: path.write_text("prompt"))
+    monkeypatch.setattr(engine, "_load_prompt", lambda path: {"loaded": str(path)})
+    ref = tmp_path / "ref.wav"
+    ref.write_bytes(b"fake")
+    chunks = list(
+        engine.synthesize_stream(
+            "Chào bạn. Hẹn gặp lại ngày mai. Cảm ơn nhiều.",
+            language="vi",
+            prompt_cache_key="voice-test",
+            ref_audio_path=str(ref),
+            ref_text="Xin chào",
+        )
+    )
+    assert len(chunks) >= 3
+    assert model.prompts_created == 1
+    assert all(c.waveform.size == 240 for c in chunks)
+    assert [c.index for c in chunks] == list(range(len(chunks)))
+    assert all(c.mode == "clone" for c in chunks)
+    assert chunks[0].prompt_cache_hit is False
+    assert chunks[-1].prompt_cache_hit is False  # prompt reused in memory
+    assert (tmp_path / "voice-test.pt").exists()
+
+    # Second call hits the on-disk prompt cache and creates no new prompt.
+    chunks2 = list(
+        engine.synthesize_stream(
+            "Chào bạn lần hai.",
+            language="vi",
+            prompt_cache_key="voice-test",
+            ref_audio_path=str(ref),
+            ref_text="Xin chào",
+        )
+    )
+    assert chunks2[0].prompt_cache_hit is True
+    assert model.prompts_created == 1
+    assert engine.prewarm_prompt(
+        prompt_cache_key="voice-test", ref_audio_path=str(ref), ref_text="Xin chào"
+    ) is False
+    assert engine.prewarm_prompt(
+        prompt_cache_key="voice-other", ref_audio_path=str(ref), ref_text="Xin chào"
+    ) is True
+    assert model.prompts_created == 2
