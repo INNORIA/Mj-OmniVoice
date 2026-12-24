@@ -1,0 +1,54 @@
+name: Sync upstream (k2-fsa/OmniVoice)
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Fast-forward master from upstream
+        run: |
+          git remote add upstream https://github.com/k2-fsa/OmniVoice.git || true
+          git fetch upstream master
+          git checkout master
+          git merge --ff-only upstream/master
+          git push origin master
+
+      - name: Propose merge into mojo/main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin mojo/main
+          if git merge-base --is-ancestor origin/master origin/mojo/main; then
+            echo "mojo/main already contains upstream/master"
+            exit 0
+          fi
+          git checkout -B mojo/main origin/mojo/main
+          git config user.name "mojo-upstream-bot"
+          git config user.email "actions@users.noreply.github.com"
+          if git merge --no-edit origin/master; then
+            branch="sync/upstream-$(date -u +%Y%m%d)"
+            git push origin "HEAD:${branch}" --force
+            body="Automatic merge of upstream/master into mojo/main. Review the diff and run tests before merging."
+            existing=$(gh pr list --head "$branch" --base mojo/main --json number --jq '.[0].number' || true)
+            if [ -z "$existing" ]; then
+              gh pr create --base mojo/main --head "$branch" --title "Sync upstream $(date -u +%Y-%m-%d)" --body "$body" || true
+            fi
+          else
+            echo "Merge conflict detected; resolve locally (see MOJO_FORK.md)."
+            git merge --abort || true
+            exit 1
+          fi
