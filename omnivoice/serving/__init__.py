@@ -26,6 +26,10 @@ from omnivoice.serving.text import (
     normalize_text_with_fallback,
     split_sentences,
 )
+from omnivoice.serving.vietnamese import (
+    localize_nonverbal_tags,
+    normalize_instruct,
+)
 
 __all__ = [
     "ServingConfig",
@@ -34,6 +38,8 @@ __all__ = [
     "SynthesisResult",
     "build_generation_config",
     "fallback_normalize_text",
+    "localize_nonverbal_tags",
+    "normalize_instruct",
     "normalize_text_with_fallback",
     "prompt_cache_path",
     "resolve_device",

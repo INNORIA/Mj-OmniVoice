@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from omnivoice.serving.text import normalize_text_with_fallback, split_sentences
+from omnivoice.serving.vietnamese import localize_nonverbal_tags, normalize_instruct
 
 logger = logging.getLogger(__name__)
 
@@ -332,10 +333,16 @@ class ServingEngine:
     # ------------------------------------------------------------------
     # Prompt cache
     # ------------------------------------------------------------------
-    def _prompt_file(self, cache_key: str) -> Optional[Path]:
+    def _prompt_file(
+        self, cache_key: str, *, preprocess_prompt: bool = True
+    ) -> Optional[Path]:
         if not self.config.prompt_cache_dir:
             return None
-        return prompt_cache_path(self.config.prompt_cache_dir, cache_key)
+        path = prompt_cache_path(self.config.prompt_cache_dir, cache_key)
+        if not preprocess_prompt:
+            # Keep the default/prewarm cache layout and isolate raw prompts.
+            return path.parent / "no-preprocess" / path.name
+        return path
 
     def _load_prompt(self, path: Path) -> Any:
         from omnivoice.models.omnivoice import VoiceClonePrompt
@@ -343,7 +350,11 @@ class ServingEngine:
         return VoiceClonePrompt.load(str(path), map_location="cpu")
 
     def _create_prompt(
-        self, ref_audio_path: str, ref_text: Optional[str]
+        self,
+        ref_audio_path: str,
+        ref_text: Optional[str],
+        *,
+        preprocess_prompt: bool = True,
     ) -> Any:
         if not ref_audio_path:
             raise ValueError("ref_audio_path is required when no cached prompt exists")
@@ -357,7 +368,7 @@ class ServingEngine:
         return self.model.create_voice_clone_prompt(
             ref_audio=ref_audio_path,
             ref_text=ref_text,
-            preprocess_prompt=True,
+            preprocess_prompt=preprocess_prompt,
         )
 
     def _save_prompt(self, prompt: Any, path: Path) -> None:
@@ -412,15 +423,17 @@ class ServingEngine:
         text = (text or "").strip()
         if not text:
             raise ValueError("text must not be empty")
-        instruct = (instruct or "").strip() or None
+        raw_instruct = (instruct or "").strip() or None
         language = (language or "").strip() or None
         has_prompt_source = bool(prompt_cache_key or ref_audio_path)
-        if instruct and has_prompt_source:
+        if raw_instruct and has_prompt_source:
             raise ValueError("instruct cannot be combined with a reference voice")
+        instruct = normalize_instruct(raw_instruct) if raw_instruct else None
         mode = "design" if instruct else ("clone" if has_prompt_source else "auto")
         raw_options = dict(options or {})
         normalize_text = bool(raw_options.pop("normalize_text", True))
         generation_config = build_generation_config(raw_options)
+        text = localize_nonverbal_tags(text)
         if normalize_text:
             text = normalize_text_with_fallback(text, language)
         return text, mode, instruct, language, generation_config
@@ -432,6 +445,7 @@ class ServingEngine:
         ref_text: Optional[str],
         timings: dict[str, float],
         *,
+        preprocess_prompt: bool,
         state: dict[str, Any],
     ) -> Any:
         """Resolve a cached/new clone prompt, reusing it across stream chunks."""
@@ -441,7 +455,9 @@ class ServingEngine:
         prompt_cache_hit = False
         prompt_cache_used = bool(prompt_cache_key)
         if prompt_cache_key:
-            cache_path = self._prompt_file(prompt_cache_key)
+            cache_path = self._prompt_file(
+                prompt_cache_key, preprocess_prompt=preprocess_prompt
+            )
             if cache_path is not None and cache_path.is_file():
                 t0 = time.perf_counter()
                 try:
@@ -459,13 +475,17 @@ class ServingEngine:
                         "No cached prompt and no ref_audio_path was supplied"
                     )
                 t0 = time.perf_counter()
-                prompt = self._create_prompt(ref_audio_path, ref_text)
+                prompt = self._create_prompt(
+                    ref_audio_path, ref_text, preprocess_prompt=preprocess_prompt
+                )
                 if cache_path is not None:
                     self._save_prompt(prompt, cache_path)
                 timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
         elif ref_audio_path:
             t0 = time.perf_counter()
-            prompt = self._create_prompt(ref_audio_path, ref_text)
+            prompt = self._create_prompt(
+                ref_audio_path, ref_text, preprocess_prompt=preprocess_prompt
+            )
             timings["prompt_ms"] = round((time.perf_counter() - t0) * 1000, 3)
 
         state["prompt_resolved"] = True
@@ -515,7 +535,12 @@ class ServingEngine:
 
         with self._lock:
             prompt = self._resolve_prompt(
-                prompt_cache_key, ref_audio_path, ref_text, timings, state=state
+                prompt_cache_key,
+                ref_audio_path,
+                ref_text,
+                timings,
+                preprocess_prompt=generation_config.preprocess_prompt,
+                state=state,
             )
             kwargs: dict[str, Any] = {
                 "text": text,
@@ -578,7 +603,12 @@ class ServingEngine:
             timings: dict[str, float] = {}
             with self._lock:
                 prompt = self._resolve_prompt(
-                    prompt_cache_key, ref_audio_path, ref_text, timings, state=state
+                    prompt_cache_key,
+                    ref_audio_path,
+                    ref_text,
+                    timings,
+                    preprocess_prompt=generation_config.preprocess_prompt,
+                    state=state,
                 )
                 kwargs: dict[str, Any] = {
                     "text": chunk_text,

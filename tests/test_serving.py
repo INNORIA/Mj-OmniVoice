@@ -13,6 +13,8 @@ from omnivoice.serving import (
     ServingEngine,
     build_generation_config,
     fallback_normalize_text,
+    localize_nonverbal_tags,
+    normalize_instruct,
     normalize_text_with_fallback,
     prompt_cache_path,
     resolve_device,
@@ -139,6 +141,145 @@ def test_fallback_normalize_vietnamese_news_numbers():
     assert "".join(out.split()) == "".join("".join(chunks).split())
 
 
+def test_normalize_instruct_vietnamese_and_english_keywords():
+    assert (
+        normalize_instruct(
+            "Giọng nữ trẻ miền Bắc, ấm áp, kể chuyện chậm rãi, có chút thì thầm…"
+        )
+        == "female, young adult, low pitch, whisper"
+    )
+    assert normalize_instruct("giọng nam trung niên trầm, vui vẻ") == (
+        "male, middle-aged, low pitch"
+    )
+    # Diacritic-less input works too.
+    assert normalize_instruct("giong nu tre, vui ve") == (
+        "female, young adult, high pitch"
+    )
+    # Canonical English instructs stay canonical.
+    assert normalize_instruct("female, young adult, moderate pitch, british accent") == (
+        "female, young adult, moderate pitch, british accent"
+    )
+    assert normalize_instruct("calm Vietnamese male narrator") == "male, low pitch"
+    assert normalize_instruct("Giọng Mỹ, nam, lớn tuổi") == (
+        "male, elderly, american accent"
+    )
+    assert normalize_instruct(None) is None
+    assert normalize_instruct("   ") is None
+    # Chinese instructs are left to upstream validation.
+    assert normalize_instruct("女，青年，高音调，四川话") == "女，青年，高音调，四川话"
+
+
+def test_normalize_instruct_avoids_false_positives_and_resolves_conflicts():
+    # "miền Nam" / "tiếng Anh" must not be read as the male-gender word "nam/anh".
+    assert normalize_instruct("giọng nữ miền Nam") == "female"
+    assert normalize_instruct("tiếng Anh, giọng nam") == "male"
+    # Explicit pitch beats an emotion hint; first explicit value wins.
+    assert normalize_instruct("giọng nữ, trầm, vui vẻ") == "female, low pitch"
+    assert normalize_instruct("giọng nam, giọng nữ") == "male"
+    assert normalize_instruct("giọng nữ, buồn bã") == "female, low pitch"
+
+
+def test_normalize_instruct_rejects_when_nothing_recognized():
+    with pytest.raises(ValueError, match="no recognized voice-design attributes"):
+        normalize_instruct("giọng đọc truyền cảm, kể chuyện cổ tích")
+    with pytest.raises(ValueError):
+        normalize_instruct("...")
+
+
+def test_normalize_instruct_output_is_accepted_by_upstream_engine():
+    from omnivoice.models.omnivoice import _resolve_instruct
+
+    for raw in (
+        "Giọng nữ trẻ miền Bắc, ấm áp, có chút thì thầm",
+        "giọng nam trung niên trầm, vui vẻ",
+        "giọng nam, giọng Mỹ, lớn tuổi",
+        "cô gái hào hứng, nói nhanh",
+        "female, young adult, moderate pitch, british accent",
+    ):
+        canonical = normalize_instruct(raw)
+        assert canonical
+        assert _resolve_instruct(canonical, use_zh=False) == canonical
+
+
+def test_localize_vietnamese_nonverbal_tags():
+    text = "Chào bạn [cười]! Thật à [thở dài] [ngạc nhiên] [hỏi]?"
+    assert localize_nonverbal_tags(text) == (
+        "Chào bạn [laughter]! Thật à [sigh] [surprise-ah] [question-ah]?"
+    )
+    assert localize_nonverbal_tags("[Cuoi lon] [tho dai] [ngac nhien]") == (
+        "[laughter] [sigh] [surprise-ah]"
+    )
+    # Canonical tags are normalised to lowercase; unknown tags stay verbatim.
+    assert localize_nonverbal_tags("[LAUGHTER] [B EY1 S] [foo] [buồn]") == (
+        "[laughter] [B EY1 S] [foo] [buồn]"
+    )
+    assert localize_nonverbal_tags("[ơ] [ồ] [hả] [nhỉ] [hừ]") == (
+        "[question-oh] [surprise-oh] [question-ah] [question-ei] "
+        "[dissatisfaction-hnn]"
+    )
+    once = localize_nonverbal_tags(text)
+    assert localize_nonverbal_tags(once) == once
+
+
+def test_prepare_localizes_instruct_and_tags():
+    text, mode, instruct, language, _ = ServingEngine._prepare(
+        "Lúc 9:30 [cười] có 2 người.",
+        "vi",
+        "Giọng nữ trẻ miền Bắc, thì thầm",
+        None,
+        None,
+        {},
+    )
+    assert text == "Lúc chín giờ ba mươi [laughter] có hai người."
+    assert mode == "design"
+    assert instruct == "female, young adult, whisper"
+    assert language == "vi"
+
+    with pytest.raises(ValueError, match="no recognized voice-design attributes"):
+        ServingEngine._prepare(
+            "Xin chào.", "vi", "kể chuyện cổ tích", None, None, {}
+        )
+
+
+def test_engine_passes_localized_instruct_and_tags_to_model(tmp_path: Path):
+    model = _FakeModel()
+    engine = ServingEngine(
+        model,
+        ServingConfig(enable_asr=False),
+        device="cpu",
+        dtype=torch.float32,
+        asr_device="cpu",
+        asr_available=False,
+        asr_error=None,
+        load_seconds=0.0,
+    )
+    result = engine.synthesize(
+        "Chào bạn [cười]! [thở dài]",
+        language="vi",
+        instruct="Giọng nữ trẻ, vui vẻ, thì thầm",
+    )
+    assert result.mode == "design"
+    call = model.calls[-1]
+    assert call["instruct"] == "female, young adult, high pitch, whisper"
+    assert call["language"] == "vi"
+    assert "[laughter]" in call["text"] and "[sigh]" in call["text"]
+    assert "[cười]" not in call["text"]
+
+    chunks = list(
+        engine.synthesize_stream(
+            "Chào bạn [cười]. Hẹn gặp lại [thở dài].",
+            language="vi",
+            instruct="giọng nam trầm",
+        )
+    )
+    assert chunks and chunks[0].mode == "design"
+    stream_calls = model.calls[-len(chunks):]
+    assert all(c["instruct"] == "male, low pitch" for c in stream_calls)
+    joined = " ".join(c["text"] for c in stream_calls)
+    assert "[laughter]" in joined and "[sigh]" in joined
+    assert "[cười]" not in joined
+
+
 def test_prepare_normalizes_by_default():
     text, mode, instruct, language, _ = ServingEngine._prepare(
         "Lúc 9:30 có 2 người.", "vi", None, "cached", None, {},
@@ -177,8 +318,14 @@ class _FakeModel:
         self.prompts_created = 0
 
     def create_voice_clone_prompt(self, ref_audio, ref_text, preprocess_prompt=True):
+        from omnivoice.models.omnivoice import VoiceClonePrompt
+
         self.prompts_created += 1
-        return {"ref": ref_audio, "text": ref_text}
+        return VoiceClonePrompt(
+            ref_audio_tokens=torch.tensor([[preprocess_prompt]]),
+            ref_text=ref_text,
+            ref_rms=0.1,
+        )
 
     def generate(self, **kwargs):
         self.calls.append(kwargs)
@@ -237,4 +384,51 @@ def test_stream_reuses_single_prompt_and_yields_chunks(tmp_path: Path, monkeypat
     assert engine.prewarm_prompt(
         prompt_cache_key="voice-other", ref_audio_path=str(ref), ref_text="Xin chào"
     ) is True
+    assert model.prompts_created == 2
+
+
+@pytest.mark.parametrize("stream_first", [False, True], ids=["one-shot", "stream"])
+def test_prompt_preprocessing_uses_separate_cache(tmp_path: Path, stream_first):
+    model = _FakeModel()
+    engine = ServingEngine(
+        model,
+        ServingConfig(prompt_cache_dir=str(tmp_path), enable_asr=False),
+        device="cpu",
+        dtype=torch.float32,
+        asr_device="cpu",
+        asr_available=False,
+        asr_error=None,
+        load_seconds=0.0,
+    )
+    cache_key = "catalog-voice"
+    reference = {"ref_audio_path": str(tmp_path / "ref.wav"), "ref_text": "Xin chào"}
+    assert engine.prewarm_prompt(prompt_cache_key=cache_key, **reference) is True
+    assert (tmp_path / "catalog-voice.pt").is_file()
+
+    def synthesize_raw(*, stream, **kwargs):
+        model.calls.clear()
+        text = "Chào bạn. Hẹn gặp lại ngày mai. Cảm ơn nhiều."
+        kwargs.update(prompt_cache_key=cache_key, options={"preprocess_prompt": False})
+        if stream:
+            results = list(engine.synthesize_stream(text, **kwargs))
+            assert len(results) >= 3
+        else:
+            results = [engine.synthesize(text, **kwargs)]
+        assert len(model.calls) == len(results)
+        prompt = model.calls[0]["voice_clone_prompt"]
+        assert prompt.ref_audio_tokens.item() is False
+        assert all(call["voice_clone_prompt"] is prompt for call in model.calls)
+        return results
+
+    raw = synthesize_raw(stream=stream_first, **reference)
+    assert all(not result.prompt_cache_hit for result in raw)
+    assert model.prompts_created == 2
+
+    # The other path can reload the same raw prompt without reference audio.
+    raw = synthesize_raw(stream=not stream_first)
+    assert all(result.prompt_cache_hit for result in raw)
+
+    default = engine.synthesize("Chào bạn.", prompt_cache_key=cache_key)
+    assert default.prompt_cache_hit is True
+    assert model.calls[-1]["voice_clone_prompt"].ref_audio_tokens.item() is True
     assert model.prompts_created == 2

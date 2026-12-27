@@ -22,6 +22,11 @@ Toàn bộ nằm trong `omnivoice/serving/`:
   tải OmniVoice, tùy chọn tải Whisper ASR để tự transcribe mẫu giọng thiếu transcript.
 - `ServingEngine.synthesize(...)`: wrapper generate một worker, khóa tuần tự, đo timing,
   hỗ trợ 3 chế độ clone / design / auto.
+- `vietnamese.py`: chuẩn hóa `instruct` tiếng Việt (có/không dấu) + tiếng Anh sang token
+  hợp lệ của upstream (giới tính, tuổi, cao độ, thì thầm, accent; cảm xúc ánh xạ xấp xỉ
+  sang cao độ), bỏ qua từ không hỗ trợ thay vì lỗi; bản địa hóa tag phi ngôn ngữ tiếng
+  Việt trong văn bản (`[cười]` → `[laughter]`, `[thở dài]` → `[sigh]`,
+  `[ngạc nhiên]` → `[surprise-ah]`, ...). Chi tiết: `docs/serving.md`.
 - Prompt cache: lưu `VoiceClonePrompt` đã mã hóa hóa từ mẫu giọng xuống đĩa, nạp lại
   cho các request sau (không cần tải/encode lại reference audio).
 - Whitelist `options` và build `OmniVoiceGenerationConfig` an toàn.
